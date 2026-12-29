@@ -1,0 +1,770 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Night Snow Drive — E30 Vibe</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: #05070d;
+    font-family: 'Courier New', monospace;
+    user-select: none;
+  }
+  canvas { display: block; width: 100%; height: 100%; }
+
+  #hud {
+    position: fixed; inset: 0; pointer-events: none;
+    color: #cfe8ff; text-shadow: 0 0 8px rgba(120,200,255,.8);
+  }
+  .hud-top {
+    position: absolute; top: 18px; left: 0; right: 0;
+    display: flex; justify-content: space-between;
+    padding: 0 24px; font-size: 14px; letter-spacing: 2px;
+  }
+  .hud-bottom {
+    position: absolute; bottom: 22px; left: 0; right: 0;
+    display: flex; justify-content: space-between; align-items: flex-end;
+    padding: 0 24px;
+  }
+  #speed {
+    font-size: 42px; font-weight: bold; color: #ffd36b;
+    text-shadow: 0 0 16px rgba(255,180,60,.9);
+    line-height: 1;
+  }
+  #speed span { font-size: 14px; color: #cfe8ff; margin-left: 4px; }
+  #score { font-size: 20px; color: #9fe8ff; }
+  #best { font-size: 12px; color: #7a9ab8; margin-top: 4px; }
+  #hint {
+    position: absolute; bottom: 50%; left: 50%; transform: translate(-50%, 50%);
+    font-size: 13px; color: #8ab4d8; text-align: center; line-height: 1.8;
+    opacity: 0; transition: opacity .4s;
+  }
+  #hint.show { opacity: 1; }
+  .vignette {
+    position: fixed; inset: 0; pointer-events: none;
+    background: radial-gradient(ellipse at center, transparent 40%, rgba(0,0,0,.75) 100%);
+  }
+  #crash {
+    position: fixed; inset: 0; pointer-events: none;
+    background: #ff2a2a; opacity: 0; transition: opacity .15s;
+  }
+  #crash.flash { opacity: .35; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<div class="vignette"></div>
+<div id="crash"></div>
+
+<div id="hud">
+  <div class="hud-top">
+    <div>❄ NIGHT SNOW DRIVE ❄</div>
+    <div id="time">00:00</div>
+  </div>
+  <div class="hud-bottom">
+    <div>
+      <div id="speed">0<span>KM/H</span></div>
+    </div>
+    <div style="text-align:right">
+      <div id="score">0 m</div>
+      <div id="best">BEST: 0 m</div>
+    </div>
+  </div>
+  <div id="hint">
+    ← → / A D — руль &nbsp;·&nbsp; ↑ W — газ &nbsp;·&nbsp; ↓ S — тормоз<br>
+    Пробел — ручник &nbsp;·&nbsp; R — рестарт
+  </div>
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  // ================== CANVAS ==================
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  let W = 0, H = 0, DPR = 1;
+
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth;
+    H = window.innerHeight;
+    canvas.width = W * DPR;
+    canvas.height = H * DPR;
+    canvas.style.width = W + 'px';
+    canvas.style.height = H + 'px';
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ================== STORAGE ==================
+  const STORE_KEY = 'night_snow_drive_v1';
+  function loadData() {
+    try {
+      const raw = localStorage.getItem(STORE_KEY);
+      if (raw) return JSON.parse(raw);
+    } catch (e) {}
+    return { best: 0, muted: false };
+  }
+  function saveData(d) {
+    try { localStorage.setItem(STORE_KEY, JSON.stringify(d)); } catch (e) {}
+  }
+  let data = loadData();
+
+  // ================== AUDIO (простой синт) ==================
+  let audioCtx = null;
+  let engineOsc = null, engineGain = null, engineNoise = null, noiseGain = null;
+  let audioReady = false;
+
+  function initAudio() {
+    if (audioReady) return;
+    try {
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      // гул двигателя
+      engineOsc = audioCtx.createOscillator();
+      engineOsc.type = 'sawtooth';
+      engineOsc.frequency.value = 60;
+      engineGain = audioCtx.createGain();
+      engineGain.gain.value = 0.0;
+      const lp = audioCtx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = 400;
+      engineOsc.connect(lp).connect(engineGain).connect(audioCtx.destination);
+      engineOsc.start();
+
+      // шум ветра/снега
+      const bufSize = audioCtx.sampleRate * 2;
+      const buf = audioCtx.createBuffer(1, bufSize, audioCtx.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < bufSize; i++) d[i] = Math.random() * 2 - 1;
+      engineNoise = audioCtx.createBufferSource();
+      engineNoise.buffer = buf;
+      engineNoise.loop = true;
+      noiseGain = audioCtx.createGain();
+      noiseGain.gain.value = 0.0;
+      const bp = audioCtx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.value = 800;
+      bp.Q.value = 0.6;
+      engineNoise.connect(bp).connect(noiseGain).connect(audioCtx.destination);
+      engineNoise.start();
+
+      audioReady = true;
+    } catch (e) {}
+  }
+
+  function updateAudio(speedRatio, active) {
+    if (!audioReady || !audioCtx) return;
+    const t = audioCtx.currentTime;
+    if (data.muted || !active) {
+      engineGain.gain.setTargetAtTime(0, t, 0.1);
+      noiseGain.gain.setTargetAtTime(0, t, 0.1);
+      return;
+    }
+    engineOsc.frequency.setTargetAtTime(45 + speedRatio * 110, t, 0.05);
+    engineGain.gain.setTargetAtTime(0.04 + speedRatio * 0.06, t, 0.1);
+    noiseGain.gain.setTargetAtTime(0.015 + speedRatio * 0.03, t, 0.1);
+  }
+
+  // ================== GAME STATE ==================
+  const state = {
+    running: true,
+    crashed: false,
+    time: 0,
+    distance: 0,
+    speed: 0,          // px/s вперёд (визуально)
+    maxSpeed: 900,
+    accel: 420,
+    brake: 900,
+    friction: 180,
+    steer: 0,
+    targetSteer: 0,
+    carX: 0,           // -1..1 смещение по дороге
+    carXv: 0,
+    roadCurve: 0,
+    curveTarget: 0,
+    curveTimer: 0,
+    shake: 0,
+    flash: 0,
+    trees: [],
+    flakes: [],
+    roadOffset: 0,
+    spawnTimer: 0,
+    obstacles: [],
+    combo: 0
+  };
+
+  // ================== SNOWFLAKES ==================
+  function initFlakes() {
+    state.flakes = [];
+    const count = Math.floor((W * H) / 9000);
+    for (let i = 0; i < count; i++) {
+      state.flakes.push({
+        x: Math.random() * W,
+        y: Math.random() * H,
+        r: Math.random() * 2 + 0.5,
+        sp: Math.random() * 60 + 20,
+        drift: (Math.random() - 0.5) * 40,
+        a: Math.random() * 0.6 + 0.2
+      });
+    }
+  }
+  initFlakes();
+
+  // ================== TREES / OBSTACLES ==================
+  function spawnTree() {
+    const side = Math.random() < 0.5 ? -1 : 1;
+    state.trees.push({
+      side,
+      x: side * (1.15 + Math.random() * 0.6),
+      y: -40,
+      h: 40 + Math.random() * 50,
+      w: 18 + Math.random() * 18,
+      seed: Math.random() * 1000
+    });
+  }
+
+  function spawnObstacle() {
+    // препятствие на дороге: снежный сугроб / конус
+    const lane = (Math.random() - 0.5) * 1.6;
+    state.obstacles.push({
+      x: lane,
+      y: -60,
+      r: 14 + Math.random() * 10,
+      type: Math.random() < 0.5 ? 'cone' : 'snow'
+    });
+  }
+
+  // ================== INPUT ==================
+  const keys = {};
+  window.addEventListener('keydown', (e) => {
+    if (['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Space'].includes(e.code)) e.preventDefault();
+    keys[e.code] = true;
+    initAudio();
+    if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+    if (e.code === 'KeyR') resetGame();
+    if (e.code === 'KeyM') { data.muted = !data.muted; saveData(data); }
+  });
+  window.addEventListener('keyup', (e) => { keys[e.code] = false; });
+  window.addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+
+  // touch
+  let touchX = null;
+  canvas.addEventListener('touchstart', (e) => {
+    initAudio();
+    if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+    touchX = e.touches[0].clientX;
+  }, { passive: true });
+  canvas.addEventListener('touchmove', (e) => {
+    if (touchX === null) return;
+    const dx = e.touches[0].clientX - touchX;
+    state.targetSteer = Math.max(-1, Math.min(1, dx / 120));
+  }, { passive: true });
+  canvas.addEventListener('touchend', () => { touchX = null; state.targetSteer = 0; });
+
+  // ================== RESET ==================
+  function resetGame() {
+    state.running = true;
+    state.crashed = false;
+    state.time = 0;
+    state.distance = 0;
+    state.speed = 0;
+    state.carX = 0;
+    state.carXv = 0;
+    state.steer = 0;
+    state.targetSteer = 0;
+    state.roadCurve = 0;
+    state.curveTarget = 0;
+    state.curveTimer = 0;
+    state.shake = 0;
+    state.flash = 0;
+    state.trees = [];
+    state.obstacles = [];
+    state.spawnTimer = 0;
+    state.combo = 0;
+    state.roadOffset = 0;
+    document.getElementById('crash').classList.remove('flash');
+    initFlakes();
+  }
+
+  // ================== UPDATE ==================
+  function update(dt) {
+    if (state.crashed) {
+      state.shake *= 0.9;
+      state.flash *= 0.9;
+      return;
+    }
+
+    state.time += dt;
+
+    // руль
+    let steerInput = 0;
+    if (keys['ArrowLeft'] || keys['KeyA']) steerInput -= 1;
+    if (keys['ArrowRight'] || keys['KeyD']) steerInput += 1;
+    if (touchX === null) state.targetSteer = steerInput;
+    state.steer += (state.targetSteer - state.steer) * Math.min(1, dt * 8);
+
+    // газ/тормоз
+    const gas = keys['ArrowUp'] || keys['KeyW'];
+    const brake = keys['ArrowDown'] || keys['KeyS'];
+    const handbrake = keys['Space'];
+
+    if (gas) state.speed += state.accel * dt;
+    else if (brake) state.speed -= state.brake * dt;
+    else state.speed -= state.friction * dt;
+
+    if (handbrake) state.speed -= state.brake * 1.4 * dt;
+    state.speed = Math.max(0, Math.min(state.maxSpeed, state.speed));
+
+    const speedRatio = state.speed / state.maxSpeed;
+
+    // смещение машины по дороге
+    const steerForce = state.steer * 2.6 * (0.35 + speedRatio);
+    state.carXv += steerForce * dt * 3.2;
+    state.carXv *= Math.pow(0.0015, dt);
+    state.carX += state.carXv * dt;
+
+    // центробежная сила от поворотов дороги
+    state.carX -= state.roadCurve * speedRatio * dt * 0.9;
+
+    // ограничение по краям
+    if (state.carX < -1.25) { state.carX = -1.25; state.carXv = 0; state.speed *= 0.985; state.shake = Math.max(state.shake, 6); }
+    if (state.carX >  1.25) { state.carX =  1.25; state.carXv = 0; state.speed *= 0.985; state.shake = Math.max(state.shake, 6); }
+
+    // повороты дороги
+    state.curveTimer -= dt;
+    if (state.curveTimer <= 0) {
+      state.curveTimer = 1.2 + Math.random() * 2.5;
+      state.curveTarget = (Math.random() - 0.5) * 1.8;
+    }
+    state.roadCurve += (state.curveTarget - state.roadCurve) * Math.min(1, dt * 1.2);
+
+    // движение вперёд
+    state.distance += state.speed * dt * 0.1;
+    state.roadOffset += state.speed * dt;
+
+    // спавн деревьев и препятствий
+    state.spawnTimer -= dt;
+    if (state.spawnTimer <= 0) {
+      state.spawnTimer = 0.35 + Math.random() * 0.5;
+      if (Math.random() < 0.7) spawnTree();
+      if (Math.random() < 0.28 && speedRatio > 0.25) spawnObstacle();
+    }
+
+    // обновление деревьев
+    for (let i = state.trees.length - 1; i >= 0; i--) {
+      const t = state.trees[i];
+      t.y += state.speed * dt * 0.9;
+      if (t.y > H + 120) state.trees.splice(i, 1);
+    }
+
+    // обновление препятствий + коллизии
+    for (let i = state.obstacles.length - 1; i >= 0; i--) {
+      const o = state.obstacles[i];
+      o.y += state.speed * dt * 0.9;
+      // позиция машины в экранных координатах
+      const carScreenY = H * 0.78;
+      if (Math.abs(o.y - carScreenY) < 34) {
+        const carScreenX = W / 2 + state.carX * (W * 0.22);
+        const obsX = W / 2 + (o.x - state.roadCurve * 0.25) * (W * 0.22);
+        if (Math.abs(obsX - carScreenX) < o.r + 26) {
+          crash();
+          state.obstacles.splice(i, 1);
+          continue;
+        }
+      }
+      if (o.y > H + 80) state.obstacles.splice(i, 1);
+    }
+
+    // снежинки
+    for (const f of state.flakes) {
+      f.y += (f.sp + state.speed * 0.25) * dt;
+      f.x += (f.drift + state.steer * 40) * dt;
+      if (f.y > H) { f.y = -10; f.x = Math.random() * W; }
+      if (f.x < -10) f.x = W + 10;
+      if (f.x > W + 10) f.x = -10;
+    }
+
+    // рекорд
+    if (state.distance > data.best) {
+      data.best = Math.floor(state.distance);
+    }
+
+    // тряска
+    state.shake *= Math.pow(0.001, dt);
+    state.flash *= Math.pow(0.001, dt);
+
+    updateAudio(speedRatio, true);
+    updateHUD();
+  }
+
+  function crash() {
+    state.crashed = true;
+    state.speed = 0;
+    state.shake = 20;
+    state.flash = 1;
+    document.getElementById('crash').classList.add('flash');
+    saveData(data);
+    updateHUD();
+    updateAudio(0, false);
+    setTimeout(() => {
+      if (state.crashed) {
+        // авто-рестарт через 2.5 сек? Нет — ждём R, но покажем подсказку
+      }
+    }, 100);
+  }
+
+  // ================== HUD ==================
+  const elSpeed = document.getElementById('speed');
+  const elScore = document.getElementById('score');
+  const elBest = document.getElementById('best');
+  const elTime = document.getElementById('time');
+  const elHint = document.getElementById('hint');
+
+  function fmtTime(t) {
+    const m = Math.floor(t / 60);
+    const s = Math.floor(t % 60);
+    return String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
+  }
+
+  function updateHUD() {
+    const kmh = Math.floor((state.speed / state.maxSpeed) * 180);
+    elSpeed.innerHTML = kmh + '<span>KM/H</span>';
+    elScore.textContent = Math.floor(state.distance) + ' m';
+    elBest.textContent = 'BEST: ' + Math.floor(data.best) + ' m';
+    elTime.textContent = fmtTime(state.time);
+    if (state.crashed) {
+      elHint.innerHTML = '💥 CRASH 💥<br>R — рестарт';
+      elHint.classList.add('show');
+    } else if (state.time < 4) {
+      elHint.innerHTML = '← → / A D — руль &nbsp;·&nbsp; ↑ W — газ &nbsp;·&nbsp; ↓ S — тормоз<br>Пробел — ручник &nbsp;·&nbsp; R — рестарт &nbsp;·&nbsp; M — звук';
+      elHint.classList.add('show');
+    } else {
+      elHint.classList.remove('show');
+    }
+  }
+
+  // ================== RENDER ==================
+  function draw() {
+    // фон — ночное небо
+    const sky = ctx.createLinearGradient(0, 0, 0, H * 0.55);
+    sky.addColorStop(0, '#05070f');
+    sky.addColorStop(0.6, '#0a1224');
+    sky.addColorStop(1, '#101c33');
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, W, H);
+
+    // звёзды
+    ctx.save();
+    ctx.globalAlpha = 0.6;
+    for (let i = 0; i < 60; i++) {
+      const sx = (i * 197.3) % W;
+      const sy = (i * 91.7) % (H * 0.45);
+      const tw = 0.5 + 0.5 * Math.sin(state.time * 2 + i);
+      ctx.fillStyle = `rgba(200,220,255,${0.2 + tw * 0.5})`;
+      ctx.fillRect(sx, sy, 1.5, 1.5);
+    }
+    ctx.restore();
+
+    // луна
+    ctx.save();
+    const moonX = W * 0.78;
+    const moonY = H * 0.16;
+    const moonGlow = ctx.createRadialGradient(moonX, moonY, 10, moonX, moonY, 120);
+    moonGlow.addColorStop(0, 'rgba(220,235,255,0.9)');
+    moonGlow.addColorStop(0.3, 'rgba(180,210,255,0.25)');
+    moonGlow.addColorStop(1, 'rgba(180,210,255,0)');
+    ctx.fillStyle = moonGlow;
+    ctx.fillRect(moonX - 120, moonY - 120, 240, 240);
+    ctx.beginPath();
+    ctx.arc(moonX, moonY, 26, 0, Math.PI * 2);
+    ctx.fillStyle = '#e8f1ff';
+    ctx.fill();
+    ctx.restore();
+
+    // дорога (перспектива)
+    const horizon = H * 0.48;
+    const roadTopW = W * 0.12;
+    const roadBotW = W * 1.6;
+    const roadCenterTop = W / 2 + state.roadCurve * W * 0.08;
+    const roadCenterBot = W / 2;
+
+    // снег по бокам
+    const snowGrad = ctx.createLinearGradient(0, horizon, 0, H);
+    snowGrad.addColorStop(0, '#1a2740');
+    snowGrad.addColorStop(1, '#0c1526');
+    ctx.fillStyle = snowGrad;
+    ctx.fillRect(0, horizon, W, H - horizon);
+
+    // дорога
+    ctx.beginPath();
+    ctx.moveTo(roadCenterTop - roadTopW / 2, horizon);
+    ctx.lineTo(roadCenterTop + roadTopW / 2, horizon);
+    ctx.lineTo(roadCenterBot + roadBotW / 2, H);
+    ctx.lineTo(roadCenterBot - roadBotW / 2, H);
+    ctx.closePath();
+    const roadGrad = ctx.createLinearGradient(0, horizon, 0, H);
+    roadGrad.addColorStop(0, '#1b1f2a');
+    roadGrad.addColorStop(0.5, '#141821');
+    roadGrad.addColorStop(1, '#0d1017');
+    ctx.fillStyle = roadGrad;
+    ctx.fill();
+
+    // разметка (пунктир по центру, перспектива)
+    ctx.save();
+    ctx.clip();
+    const stripeCount = 14;
+    for (let i = 0; i < stripeCount; i++) {
+      const p = ((i + (state.roadOffset * 0.004) % 1) / stripeCount);
+      const t = p * p; // перспективное сжатие
+      const y = horizon + (H - horizon) * t;
+      const w = roadTopW + (roadBotW - roadTopW) * t;
+      const cx = roadCenterTop + (roadCenterBot - roadCenterTop) * t;
+      const dashH = 6 + 26 * t;
+      const dashW = 2 + 10 * t;
+      ctx.fillStyle = `rgba(220,230,245,${0.25 + 0.55 * t})`;
+      ctx.fillRect(cx - dashW / 2, y, dashW, dashH);
+    }
+    ctx.restore();
+
+    // обочины — снежные сугробы
+    ctx.save();
+    ctx.globalAlpha = 0.35;
+    ctx.fillStyle = '#9fb8d8';
+    for (let i = 0; i < 20; i++) {
+      const p = ((i + (state.roadOffset * 0.002) % 1) / 20);
+      const t = p * p;
+      const y = horizon + (H - horizon) * t;
+      const w = roadTopW + (roadBotW - roadTopW) * t;
+      const cx = roadCenterTop + (roadCenterBot - roadCenterTop) * t;
+      const bumpW = 8 + 40 * t;
+      ctx.fillRect(cx - w / 2 - bumpW, y, bumpW, 2 + 10 * t);
+      ctx.fillRect(cx + w / 2, y, bumpW, 2 + 10 * t);
+    }
+    ctx.restore();
+
+    // деревья (силуэты)
+    for (const t of state.trees) {
+      const scale = 0.4 + (t.y / H) * 1.4;
+      const x = W / 2 + (t.x - state.roadCurve * 0.3) * (W * 0.22);
+      const y = t.y;
+      const h = t.h * scale;
+      const w = t.w * scale;
+      ctx.save();
+      ctx.translate(x, y);
+      // ствол
+      ctx.fillStyle = '#0a0f18';
+      ctx.fillRect(-w * 0.08, 0, w * 0.16, h * 0.4);
+      // крона (ёлка)
+      ctx.fillStyle = '#0d1a2b';
+      for (let k = 0; k < 3; k++) {
+        const kt = k / 3;
+        ctx.beginPath();
+        ctx.moveTo(0, -h * (0.4 + kt * 0.55));
+        ctx.lineTo(-w * (0.5 - kt * 0.15), -h * (0.15 + kt * 0.45));
+        ctx.lineTo(w * (0.5 - kt * 0.15), -h * (0.15 + kt * 0.45));
+        ctx.closePath();
+        ctx.fill();
+      }
+      // снег на ветках
+      ctx.fillStyle = 'rgba(200,220,245,0.35)';
+      for (let k = 0; k < 3; k++) {
+        const kt = k / 3;
+        ctx.beginPath();
+        ctx.moveTo(0, -h * (0.55 + kt * 0.55));
+        ctx.lineTo(-w * (0.28 - kt * 0.08), -h * (0.32 + kt * 0.45));
+        ctx.lineTo(w * (0.28 - kt * 0.08), -h * (0.32 + kt * 0.45));
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // препятствия
+    for (const o of state.obstacles) {
+      const scale = 0.4 + (o.y / H) * 1.4;
+      const x = W / 2 + (o.x - state.roadCurve * 0.25) * (W * 0.22);
+      const y = o.y;
+      ctx.save();
+      ctx.translate(x, y);
+      if (o.type === 'cone') {
+        ctx.fillStyle = '#ff7a1a';
+        ctx.beginPath();
+        ctx.moveTo(0, -o.r * scale * 1.6);
+        ctx.lineTo(-o.r * scale * 0.8, o.r * scale * 0.6);
+        ctx.lineTo(o.r * scale * 0.8, o.r * scale * 0.6);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(-o.r * scale * 0.55, -o.r * scale * 0.4, o.r * scale * 1.1, o.r * scale * 0.3);
+      } else {
+        // снежный сугроб
+        ctx.fillStyle = '#c8dcf2';
+        ctx.beginPath();
+        ctx.ellipse(0, 0, o.r * scale * 1.4, o.r * scale * 0.9, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = 'rgba(255,255,255,0.35)';
+        ctx.beginPath();
+        ctx.ellipse(-o.r * scale * 0.3, -o.r * scale * 0.3, o.r * scale * 0.7, o.r * scale * 0.4, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // машина
+    drawCar();
+
+    // снежинки поверх
+    for (const f of state.flakes) {
+      ctx.globalAlpha = f.a;
+      ctx.fillStyle = '#dcecff';
+      ctx.beginPath();
+      ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    // тряска
+    if (state.shake > 0.5) {
+      ctx.save();
+      const sx = (Math.random() - 0.5) * state.shake;
+      const sy = (Math.random() - 0.5) * state.shake;
+      ctx.translate(sx, sy);
+      ctx.restore();
+    }
+  }
+
+  function drawCar() {
+    const carW = W * 0.14;
+    const carH = carW * 0.55;
+    const carX = W / 2 + state.carX * (W * 0.22);
+    const carY = H * 0.78;
+
+    ctx.save();
+    ctx.translate(carX, carY);
+
+    // тень
+    ctx.fillStyle = 'rgba(0,0,0,0.5)';
+    ctx.beginPath();
+    ctx.ellipse(0, carH * 0.55, carW * 0.62, carH * 0.22, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // кузов (вид сзади) — E30 vibe: угловатый, низкий
+    // основной корпус
+    ctx.fillStyle = '#1b1f26';
+    ctx.beginPath();
+    ctx.moveTo(-carW * 0.5, 0);
+    ctx.lineTo(-carW * 0.46, -carH * 0.55);
+    ctx.lineTo(-carW * 0.36, -carH * 0.9);
+    ctx.lineTo(carW * 0.36, -carH * 0.9);
+    ctx.lineTo(carW * 0.46, -carH * 0.55);
+    ctx.lineTo(carW * 0.5, 0);
+    ctx.closePath();
+    ctx.fill();
+
+    // верх (крыша/заднее стекло)
+    ctx.fillStyle = '#0e1117';
+    ctx.beginPath();
+    ctx.moveTo(-carW * 0.36, -carH * 0.9);
+    ctx.lineTo(-carW * 0.28, -carH * 1.15);
+    ctx.lineTo(carW * 0.28, -carH * 1.15);
+    ctx.lineTo(carW * 0.36, -carH * 0.9);
+    ctx.closePath();
+    ctx.fill();
+
+    // заднее стекло
+    ctx.fillStyle = 'rgba(80,130,180,0.35)';
+    ctx.beginPath();
+    ctx.moveTo(-carW * 0.3, -carH * 0.92);
+    ctx.lineTo(-carW * 0.24, -carH * 1.1);
+    ctx.lineTo(carW * 0.24, -carH * 1.1);
+    ctx.lineTo(carW * 0.3, -carH * 0.92);
+    ctx.closePath();
+    ctx.fill();
+
+    // багажник / спойлер
+    ctx.fillStyle = '#2a2f3a';
+    ctx.fillRect(-carW * 0.42, -carH * 0.58, carW * 0.84, carH * 0.08);
+
+    // задние фонари — легендарные красные полосы
+    const brake = keys['ArrowDown'] || keys['KeyS'];
+    const lightGlow = brake ? 1 : 0.75;
+    ctx.save();
+    ctx.shadowColor = 'rgba(255,40,40,0.9)';
+    ctx.shadowBlur = brake ? 30 : 18;
+    ctx.fillStyle = `rgba(255,${brake ? 60 : 30},${brake ? 60 : 30},${lightGlow})`;
+    ctx.fillRect(-carW * 0.44, -carH * 0.42, carW * 0.3, carH * 0.1);
+    ctx.fillRect(carW * 0.14, -carH * 0.42, carW * 0.3, carH * 0.1);
+    ctx.restore();
+
+    // номерной знак
+    ctx.fillStyle = '#d8d8d8';
+    ctx.fillRect(-carW * 0.14, -carH * 0.28, carW * 0.28, carH * 0.12);
+    ctx.fillStyle = '#222';
+    ctx.font = `bold ${Math.max(6, carW * 0.07)}px monospace`;
+    ctx.textAlign = 'center';
+    ctx.fillText('E30', 0, -carH * 0.18);
+
+    // колеса
+    ctx.fillStyle = '#05070a';
+    ctx.fillRect(-carW * 0.52, -carH * 0.05, carW * 0.14, carH * 0.35);
+    ctx.fillRect(carW * 0.38, -carH * 0.05, carW * 0.14, carH * 0.35);
+
+    // выхлоп
+    ctx.fillStyle = '#111';
+    ctx.fillRect(-carW * 0.1, carH * 0.02, carW * 0.06, carH * 0.08);
+    ctx.fillRect(carW * 0.04, carH * 0.02, carW * 0.06, carH * 0.08);
+
+    ctx.restore();
+
+    // фары — свет вперёд (лучи)
+    ctx.save();
+    const lightX = carX;
+    const lightY = carY - carH * 0.5;
+    const grad = ctx.createRadialGradient(lightX, lightY, 10, lightX, lightY, W * 0.6);
+    grad.addColorStop(0, 'rgba(255,240,200,0.18)');
+    grad.addColorStop(1, 'rgba(255,240,200,0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.moveTo(lightX - 20, lightY);
+    ctx.lineTo(lightX - W * 0.35, H * 0.15);
+    ctx.lineTo(lightX + W * 0.35, H * 0.15);
+    ctx.lineTo(lightX + 20, lightY);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // ================== LOOP ==================
+  let last = performance.now();
+  function loop(now) {
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    update(dt);
+    draw();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+
+  // старт
+  updateHUD();
+
+  // сохранять рекорд при уходе
+  window.addEventListener('beforeunload', () => saveData(data));
+
+  // ================== УПРАВЛЕНИЕ ЗВУКОМ (M) ==================
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'KeyM') {
+      data.muted = !data.muted;
+      saveData(data);
+    }
+  });
+
+})();
+</script>
+</body>
+</html>
